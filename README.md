@@ -1,6 +1,7 @@
 # esp32_proj
 
-ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 WS2812 呼吸灯**。
+ESP32-S3（N16R8）**双工对讲机**：INMP441 麦克风 + MAX98357A 功放，
+通信方式可在编译期用宏切换 **ESP-NOW / UDP / MQTT**，带回声消除、降噪、防啸叫，3 个按键控制音量与复位。
 
 开发环境：**VS Code + PlatformIO IDE 扩展**（不是 Arduino IDE）。
 
@@ -10,11 +11,60 @@ ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 
 
 | # | 功能 | 说明 |
 | - | ---- | ---- |
-| 1 | 串口问候 | 开机打印 `hello nuaa...`，之后每 2 s 重复一次（心跳） |
-| 2 | 开机自检 | 打印芯片型号、Flash、PSRAM、堆内存，用于一眼确认板型配置是否正确 |
-| 3 | 呼吸灯 | 板上 WS2812 以约 3 s 周期平滑「渐亮 → 渐灭」，带 gamma 校正 |
+| 1 | 双工对讲 | 16 kHz / 16 bit 单声道，**Opus** 压缩（参考小智 AI：VOIP 模式、复杂度 3、DTX，另开带内 FEC），默认 24 kbps（实测均值约 20 kbps），两块相同固件的板子互通，收发同时进行 |
+| 2 | 三种通信方式 | `COMM_MODE` 宏：`COMM_ESPNOW`（默认，无需路由器）/ `COMM_UDP` / `COMM_MQTT` |
+| 3 | 降噪 | 100 Hz 高通（去直流与低频噪声）+ 频谱降噪（最小值噪声跟踪 + 维纳增益，最大衰减 18 dB） |
+| 4 | 防啸叫 | ① NLMS 回声消除（512 抽头 = 32 ms）② 对端说话时发送端软衰减（-12 dB，仍可双讲）③ 持续窄带强音自动陷波 |
+| 5 | 按键 | 音量+、音量-（按住连发）、RESET（软件复位） |
+| 6 | 状态灯 | 红色慢闪 = 链路未就绪；绿色 = 待机；蓝色 = 正在播放对端语音；红色快闪 = 音频初始化失败 |
+| 7 | 串口统计 | 开机打印 `hello nuaa...` 与配置；之后每 2 s 一行：收发包数、丢包、抖动缓冲、ERLE、每帧耗时、堆内存 |
 
-全程用 `millis()` 做非阻塞调度，后续可直接在同一 `loop()` 里追加 WiFi / 音频任务。
+### 1.1 切换通信方式
+
+改 `platformio.ini` 里的 `-DCOMM_MODE=...`（**两块板必须一致**），重新编译烧录：
+
+| 宏值 | 链路 | 需要 | 端到端延迟（预缓冲） |
+| ---- | ---- | ---- | ---- |
+| `COMM_ESPNOW` | ESP-NOW 广播，信道 `ESPNOW_CHANNEL`（默认 1） | 无 | 约 64 ms |
+| `COMM_UDP` | WiFi STA + UDP 广播（端口 5004）；定义 `UDP_PEER_IP` 可改单播 | 同一路由器，且路由器未开 AP 隔离 | 约 96 ms |
+| `COMM_MQTT` | WiFi STA + MQTT（QoS 0，主题 `MQTT_TOPIC`），Opus 帧 60 ms/包 | 路由器 + MQTT Broker | 约 240 ms |
+
+UDP / MQTT 的 WiFi 与 Broker 配置放在 `src/secrets.h`（已加入 `.gitignore`），复制 `src/secrets.example.h` 并填写。
+MQTT 默认指向公共 Broker `broker.emqx.io`，**语音内容会经过第三方**，请改成自建 Broker 或至少改用独有的 `MQTT_TOPIC`。
+
+所有可调项（引脚、降噪强度、AEC 参数、抖动缓冲等）都集中在 [src/config.h](src/config.h)，均可用 `-D` 覆盖。
+
+### 1.2 接线
+
+| ESP32-S3 | INMP441 麦克风 | | ESP32-S3 | MAX98357A 功放 |
+| -------- | -------------- | - | -------- | -------------- |
+| GPIO4 | WS | | GPIO7 | DIN |
+| GPIO5 | SCK | | GPIO15 | BCLK |
+| GPIO6 | SD | | GPIO16 | LRC |
+| 3V3 | VDD | | 3V3 | Vin（SD 短接 Vin = 左右声道混合） |
+| GND | GND、L/R（左声道） | | GND | GND、GAIN（BGA 封装不用短接） |
+
+按键（一端接引脚，另一端接 GND，使用内部上拉）：**GPIO9 = 音量+，GPIO10 = 音量-，GPIO11 = RESET**。
+这三个脚不是 strapping 脚，也避开了 Flash/PSRAM（GPIO26–37）、USB（19/20）、串口（43/44）与 WS2812（48）。
+开机时被按住的按键会被忽略直到松开，避免 RESET 键短路造成重启循环。
+
+> 若 INMP441 的 L/R 接 3V3（右声道），加 `-DMIC_USE_RIGHT_CHANNEL=1`。
+
+### 1.3 调试与调参
+
+- **回声/啸叫仍然明显**：先看统计行里的 `erle`（对端说话时的回声抑制比，>15 dB 说明 AEC 已收敛）。
+  `erle` 很低时，调整 `AEC_REF_DELAY`（默认 `kSpkQueueSamples-128`，即 384）±128 观察；麦克风与喇叭尽量隔开、不要对着放，
+  喇叭音量别开太大；也可把 `DUCK_GAIN` 降到 0.1 增强抑制（代价是双讲时本地声音更弱）。
+- **声音发“空”**：降低 `NS_MAX_ATTEN_DB`（如 12）。
+- **本地声音太小/爆音**：调 `MIC_GAIN`（默认 4.0）。
+- **断断续续**：看 `lost` / `under`；增大 `JITTER_TARGET_MS`。
+- **CPU 余量**：统计行 `us: dsp / enc / dec (avg/max)` 为降噪+回声消除、Opus 编码、Opus 解码的每帧耗时（µs）。
+  dsp 预算 16000；enc/dec 预算为 `CODEC_FRAME_MS × 1000`（默认 20000，MQTT 60000），均应明显低于预算。
+  若 enc 太慢，可降 `CODEC_COMPLEXITY`。
+- **Opus 参数**（[src/config.h](src/config.h)）：`CODEC_FRAME_MS`（10/20/40/60，默认 ESP-NOW/UDP 20、MQTT 60）、
+  `CODEC_BITRATE`、`CODEC_COMPLEXITY`、`CODEC_DTX`、`CODEC_FEC`、`CODEC_LOSS_PERC`。两块板的 `CODEC_FRAME_MS` 不必相同（接收端按包解析时长）。
+- **许可证提示**：Opus 库 `sh123/esp32_opus` 为 GPL-3.0（Opus 本身为 BSD），若要闭源分发固件请换用 BSD 许可的 Opus 源码。
+- 降噪假定开机前约 0.3 s 为环境噪声，开机瞬间请保持安静；之后噪声谱会自动跟踪更新。
 
 ---
 
@@ -22,7 +72,7 @@ ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 
 
 - 核心板：**YD-ESP32-S3-classics**（ESP32-S3-WROOM-1，**16 MB Flash + 8 MB Octal PSRAM**）
 - 板载 USB 转串口：**沁恒 CH34x 系**（VID `0x1A86`，非 ESP32-S3 原生 USB）
-- 板上 WS2812：数据脚默认 **GPIO48**
+- 板上 WS2812：数据脚默认 **GPIO48**（用作状态灯）
 
 > **GPIO48 与 GPIO38**：`variants/esp32s3` 的默认值是 48，本板原理图也命中 `IO48`，故默认用 48。
 > 若烧录后**串口正常但灯不亮**，把 `platformio.ini` 里的 `-DPIN_RGB=38` 取消注释即可切换（部分 v1.1 版本用 38）。
@@ -122,14 +172,21 @@ pio run -t clean
 
 ## 5. 验收标准
 
-| # | 判据 |
-| - | ---- |
-| C1 | `pio run` 成功，无 error |
-| C2 | `pio run -t upload` 成功，板子自动复位 |
-| C3 | 115200 串口出现 `hello nuaa...`，之后每 2 s 重复 |
-| C4 | 自检行显示 `flash 16 MB (expect 16)`、`psram 8 MB (expect 8)` |
-| C5 | WS2812 以约 3 s 周期平滑亮灭，无闪烁、无跳变 |
-| C6 | 连续运行 ≥ 5 min 无复位、无 `Guru Meditation` |
+| # | 判据 | 状态 |
+| - | ---- | ---- |
+| C1 | 三种 `COMM_MODE` 均 `pio run` 成功，无 warning / error | 已验证 |
+| C2 | `pio run -t upload` 成功，板子自动复位；串口出现 `hello nuaa...` 与 `mode ...` / `pins ...` 配置行 | 需硬件验证 |
+| C3 | 两块板同模式烧录后，状态灯变绿；一端说话，另一端喇叭听到清晰人声，双向同时说话互不中断 | 需硬件验证 |
+| C4 | 安静环境下喇叭底噪明显低于未降噪；喇叭与麦克风靠近、音量开大时无持续啸叫 | 需硬件验证 |
+| C5 | 对端说话时统计行 `erle` > 15 dB；`dsp` / `enc` / `dec` 的 max 均远小于各自帧预算 | 需硬件验证 |
+| C6 | 按音量+/-：串口打印 `volume n/10`，喇叭音量随之变化，按住连发；按 RESET 板子重启 | 需硬件验证 |
+| C7 | 连续运行 ≥ 5 min 无复位、无 `Guru Meditation` | 需硬件验证 |
+
+Opus 已在主机上用合成语音测试编解码往返：20 ms 帧均值 51 B（20.6 kbps），最大 77 B（ESP-NOW 限 242 B）；60 ms 帧最大 197 B；
+DTX 静音时降为 1 B/帧；每 4 包丢 1 包时 FEC 恢复正常。编码器/解码器状态约 38.6 KB / 17.8 KB。
+DSP 算法（FFT 降噪、NLMS 回声消除、啸叫陷波）已在主机上用合成信号测试：
+FFT/重叠相加重建误差 ~1e-14；底噪 -15 dB 且不吃语音；单讲回声 -45 dB（ERLE ≈ 42 dB）；
+双讲时本地语音只受 DUCK_GAIN 衰减（-12 dB）；纯音啸叫 0.13 s 内被陷波。**真实声学路径需上板调参。**
 
 ---
 
@@ -140,7 +197,11 @@ pio run -t clean
 | `IncompatiblePlatform: ... >=6.1.19` | PlatformIO Core 版本过低，升级 Core 到 ≥ 6.1.19（见第 3 节） |
 | `Failed to install Python dependencies into penv` | pioarduino 安装 16 个 Python 依赖时有 **300 s 硬超时**（见 `platforms/espressif32/builder/penv_setup.py` 的 `timeout=300`）；网络慢就会失败。**再跑一次 `pio run` 即可**（依赖已缓存，第二次走缓存会很快通过） |
 | `FileNotFoundError: ... 'esp-rom-elfs-*.tar.gz.tmp'` | 同类下载竞态，重跑即可 |
-| 串口有输出、灯不亮 | WS2812 可能接 GPIO38，取消 `-DPIN_RGB=38` 注释后重新编译 |
+| 状态灯颜色不对 / 不亮 | WS2812 可能接 GPIO38，取消 `-DPIN_RGB=38` 注释后重新编译 |
+| 红灯一直慢闪（UDP/MQTT） | WiFi 未连上或 Broker 不可达：检查 `src/secrets.h`；UDP 还要确认路由器未开 AP 隔离 |
+| 灯绿但听不到对方 | 两块板 `COMM_MODE`、`ESPNOW_CHANNEL` / `UDP_PORT` / `MQTT_TOPIC` 是否一致；看统计行 `rx` 是否增长 |
+| 麦克风无声 / 只有噪声 | 检查 INMP441 的 L/R 脚（接 GND = 左声道，接 3V3 需 `-DMIC_USE_RIGHT_CHANNEL=1`）；看 `mic` dBFS 是否随说话变化 |
+| 喇叭无声 | 检查 MAX98357A 的 Vin、SD（接 Vin）、DIN/BCLK/LRC 接线；音量是否为 0 |
 | 串口无任何输出 | 确认用的是**板上 USB 转串口**那个 USB-C 口；确认监视器波特率 115200；先关闭其它占用该 COM 口的程序 |
 | 上传失败 “端口被占用” | 先关掉 PlatformIO/Arduino 的串口监视器再上传 |
 | 上传握手失败 | 把 `upload_speed` 从 921600 降到 460800 或 115200 |
@@ -152,8 +213,18 @@ pio run -t clean
 
 ```
 esp32_proj/
-├─ platformio.ini          # 板卡、平台、串口、构建参数
-├─ src/main.cpp            # 全部逻辑（问候 + 自检 + 呼吸灯）
+├─ platformio.ini          # 板卡、平台、串口、构建参数（含 COMM_MODE 宏）
+├─ src/
+│  ├─ main.cpp             # 入口：启动、状态灯、串口统计
+│  ├─ config.h             # 引脚、通信方式与全部可调参数
+│  ├─ secrets.example.h    # WiFi / MQTT 凭据模板（复制为 secrets.h，不入库）
+│  ├─ intercom.{h,cpp}     # audio / codec(Opus) / net 三个任务 + 抖动缓冲 + 丢包补偿 + 音量
+│  ├─ audio_io.{h,cpp}     # I2S：INMP441 采集 / MAX98357A 播放
+│  ├─ voice_dsp.{h,cpp}    # 高通、NLMS 回声消除、FFT 降噪、啸叫陷波、回声抑制
+│  ├─ packet.h             # 网络包格式（8 字节包头 + 1 个 Opus 帧）
+│  ├─ jitter_buffer.h      # 接收端抖动缓冲
+│  ├─ buttons.{h,cpp}      # 音量+ / 音量- / RESET
+│  └─ transport*.{h,cpp}   # ESP-NOW / UDP / MQTT 三种传输实现（按宏选其一编译）
 ├─ README.md               # 本文件
 ├─ .gitignore
 └─ docs/
@@ -162,6 +233,3 @@ esp32_proj/
    └─ assets/
       └─ dev-env-layers.png  # esp32-dev-env.md 引用的层次结构图
 ```
-
-后续要做 MP3 / 网络播放，建议在 `lib_deps` 里加 `ESP32-audioI2S`，并把播放任务放进同一个 `loop()`；
-注意 I2S 引脚不要与 WS2812（GPIO48）冲突。

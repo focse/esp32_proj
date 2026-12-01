@@ -1,40 +1,57 @@
-// 目标：ESP32-S3（N16R8）最小验板工程
-//   1. 串口输出 "hello nuaa..."
-//   2. 用板上 WS2812 做呼吸灯
+// ESP32-S3 双工对讲机：INMP441 麦克风 + MAX98357A 功放，
+// 通信方式由 COMM_MODE 宏选择（ESP-NOW / UDP / MQTT，见 config.h 与 platformio.ini）。
 //
-// 全程使用 millis() 做非阻塞调度，不用 delay() 驱动动画，
-// 便于后续在同一 loop() 里追加 WiFi / 音频等任务。
+// 串口监视器（115200）每 2 s 输出一行统计，状态灯含义：
+//   红色慢闪  链路未就绪（WiFi / Broker 未连上）    绿色  链路就绪，待机
+//   蓝色      正在播放对端语音                      红色快闪  音频初始化失败
 #include <Arduino.h>
 
-// 板上 WS2812 数据引脚。大多数 N16R8 板为 GPIO48；
-// 若点灯无反应，用 build_flags 里的 -DPIN_RGB=38 覆盖（或直接在此改 38）。
-#ifndef PIN_RGB
-#define PIN_RGB 48
-#endif
+#include "buttons.h"
+#include "config.h"
+#include "intercom.h"
+#include "packet.h"
+#include "transport.h"
 
 namespace {
 
-// 呼吸灯颜色（默认红色）。想换颜色只改这三个值即可：
-//   暖白 255,180,120 ／ 青色 0,180,255 ／ 绿色 0,255,0
-constexpr uint8_t kLedR = 255, kLedG = 0, kLedB = 0;
+constexpr uint32_t kStatsMs = 2000;
+constexpr uint32_t kLedMs = 50;
+constexpr uint8_t kLedLevel = 40;  // WS2812 很亮，40/255 已足够
 
-constexpr uint8_t kMaxBrightness = 64;      // 0-255。WS2812 很亮，64 已是舒适亮度
-constexpr uint32_t kBreathMs = 3000;        // 一次完整「渐亮 -> 渐灭」的周期
-constexpr uint32_t kFrameMs = 20;           // 刷新步进；3000/20 = 150 级，足够平滑
-constexpr uint32_t kHelloMs = 2000;         // "hello nuaa..." 心跳打印周期
-
-// 开机自检：一眼确认 Flash / PSRAM 是否与 N16R8 相符（配错板型会在这里暴露）
 void printIdentityCard() {
-  Serial.printf("chip  %s rev %d, %d cores @ %lu MHz\n", ESP.getChipModel(), ESP.getChipRevision(),
-                ESP.getChipCores(), static_cast<unsigned long>(ESP.getCpuFreqMHz()));
-  Serial.printf("flash %lu MB (expect 16), psram %lu MB (expect 8), heap %lu KB\n",
+  Serial.printf("chip  %s rev %d, %d cores @ %lu MHz, flash %lu MB, psram %lu MB\n", ESP.getChipModel(),
+                ESP.getChipRevision(), ESP.getChipCores(), static_cast<unsigned long>(ESP.getCpuFreqMHz()),
                 static_cast<unsigned long>(ESP.getFlashChipSize() / (1024 * 1024)),
-                static_cast<unsigned long>(ESP.getPsramSize() / (1024 * 1024)),
-                static_cast<unsigned long>(ESP.getFreeHeap() / 1024));
-  Serial.printf("rgb   GPIO %d, breath %lu ms\n", PIN_RGB, static_cast<unsigned long>(kBreathMs));
+                static_cast<unsigned long>(ESP.getPsramSize() / (1024 * 1024)));
+  Serial.printf("mode  %s, %lu Hz, opus %d ms frame, %d bit/s, complexity %d, dtx %d, fec %d, jitter %d ms\n",
+                transportName(), static_cast<unsigned long>(kSampleRate), CODEC_FRAME_MS, CODEC_BITRATE,
+                CODEC_COMPLEXITY, CODEC_DTX, CODEC_FEC, JITTER_TARGET_MS);
+  Serial.printf("pins  mic WS%d SCK%d SD%d | spk DIN%d BCLK%d LRC%d | btn vol+ %d vol- %d reset %d\n", PIN_MIC_WS,
+                PIN_MIC_SCK, PIN_MIC_SD, PIN_SPK_DIN, PIN_SPK_BCLK, PIN_SPK_LRC, PIN_BTN_VOL_UP, PIN_BTN_VOL_DOWN,
+                PIN_BTN_RESET);
+}
 
-  if (ESP.getPsramSize() == 0) {
-    Serial.println("warn  no PSRAM detected - check the board setting in platformio.ini");
+void printStats() {
+  const IntercomStats s = intercomStats();
+  auto ul = [](uint32_t v) { return static_cast<unsigned long>(v); };
+  Serial.printf("[%s %s] vol %d/%d | tx %lu (avg %lu B, fail %lu drop %lu) rx %lu (lost %lu late %lu bad %lu) | "
+                "jitter %lu ms %s under %lu over %lu | mic %.0f out %.0f dBFS erle %.1f dB far %d notch %d | "
+                "us: dsp %lu/%lu enc %lu/%lu dec %lu/%lu (avg/max) | heap %lu KB\n",
+                transportName(), intercomLinkReady() ? "up" : "down", intercomVolume(), VOLUME_STEPS,
+                ul(s.txPackets), ul(s.txPackets ? s.txBytes / s.txPackets : 0), ul(s.txFailed), ul(s.txDropped),
+                ul(s.rxPackets), ul(s.rxLost), ul(s.rxLate), ul(s.rxInvalid), ul(s.jitterMs),
+                s.playing ? "play" : "idle", ul(s.underruns), ul(s.overflows), s.voice.micDb, s.voice.outDb,
+                s.voice.erleDb, s.voice.farActive, s.voice.notches, ul(s.frameAvgUs), ul(s.frameMaxUs),
+                ul(s.encAvgUs), ul(s.encMaxUs), ul(s.decAvgUs), ul(s.decMaxUs), ul(ESP.getFreeHeap() / 1024));
+}
+
+void updateLed(uint32_t now) {
+  if (!intercomLinkReady()) {
+    rgbLedWrite(PIN_RGB, (now / 500) % 2 ? kLedLevel : 0, 0, 0);
+  } else if (intercomPlaying()) {
+    rgbLedWrite(PIN_RGB, 0, 0, kLedLevel);
+  } else {
+    rgbLedWrite(PIN_RGB, 0, kLedLevel / 4, 0);
   }
 }
 
@@ -45,39 +62,31 @@ void setup() {
   delay(1500);  // 等串口监视器挂上，避免丢掉第一行
 
   Serial.println("hello nuaa...");
-  printIdentityCard();
+  buttonsBegin();
 
-  rgbLedWrite(PIN_RGB, 0, 0, 0);  // 显式熄灭，确立已知初始状态
+  if (!intercomBegin()) {
+    Serial.println("error audio/intercom init failed, check wiring and the log above");
+    for (;;) {
+      rgbLedWrite(PIN_RGB, (millis() / 150) % 2 ? kLedLevel : 0, 0, 0);
+      delay(50);
+    }
+  }
+  printIdentityCard();
 }
 
 void loop() {
-  static uint32_t lastHello = 0;
-  static uint32_t lastFrame = 0;
+  static uint32_t lastStats = 0, lastLed = 0;
   const uint32_t now = millis();
 
-  if (now - lastHello >= kHelloMs) {
-    lastHello = now;
-    Serial.println("hello nuaa...");
+  buttonsPoll();
+
+  if (now - lastLed >= kLedMs) {
+    lastLed = now;
+    updateLed(now);
   }
-
-  if (now - lastFrame >= kFrameMs) {
-    lastFrame = now;
-
-    // 三角波：0 -> 峰值 -> 0，周期 kBreathMs
-    const uint32_t half = (kBreathMs / kFrameMs) / 2;
-    const uint32_t t = (now % kBreathMs) / kFrameMs;
-    const uint32_t raw = t < half ? t : (2 * half - 1 - t);
-
-    // 先归一到 0..kMaxBrightness，再取平方做 gamma 校正，呼吸更接近人眼感受
-    const uint8_t lvl = static_cast<uint8_t>(raw * kMaxBrightness / (half - 1));
-
-    // 注意除数是 kMaxBrightness 而不是 255：
-    // 255 会把峰值压到 kMaxBrightness²/255 ≈ 16（即 16/255），亮度损失过半且只有 17 级；
-    // 除以 kMaxBrightness 可让峰值真正达到 kMaxBrightness（64/255），且有 49 级过渡。
-    const uint8_t g = static_cast<uint8_t>(static_cast<uint32_t>(lvl) * lvl / kMaxBrightness);
-
-    rgbLedWrite(PIN_RGB, kLedR * g / 255, kLedG * g / 255, kLedB * g / 255);
+  if (now - lastStats >= kStatsMs) {
+    lastStats = now;
+    printStats();
   }
-
-  delay(1);  // 让出 CPU，避免任务看门狗复位
+  delay(5);
 }
